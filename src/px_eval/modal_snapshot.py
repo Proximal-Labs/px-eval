@@ -22,6 +22,16 @@ SOURCE = PurePosixPath("/app")
 STAGE = "/tmp/px-snapshot"
 MARKER = ".px-modal-snapshot.json"
 SNAPSHOT_TIMEOUT_SEC = 600
+# Run in the stage: fail on a symlink that is absolute or resolves outside it, as Harbor's own
+# /app transfer does (tarfile filter="data"), so the verifier never follows a link out of /app.
+ESCAPING_LINKS_CHECK = (
+    "find . -type l -exec sh -c '"
+    "for link; do target=$(readlink \"$link\"); "
+    "case $target in /*) ;; *) case $(realpath -m -- \"$(dirname -- \"$link\")/$target\") in "
+    "\"$0\"|\"$0\"/*) continue;; esac;; esac; "
+    "echo \"symlink points outside the snapshot: $link -> $target\" >&2; exit 1; "
+    "done' \"$(pwd -P)\" {} +"
+)
 
 
 class SnapshotModalEnvironment(ModalEnvironment):
@@ -49,7 +59,8 @@ class SnapshotModalEnvironment(ModalEnvironment):
         # The same tar excludes as Harbor's download, so the verifier sees the same files.
         flags = " ".join(f"--exclude={shlex.quote(pattern)}" for pattern in exclude)
         result = await self.exec(
-            f"set -o pipefail; rm -rf {STAGE} && mkdir -p {STAGE} && tar -cf - {flags} -C {SOURCE} . | tar -xf - -C {STAGE}",
+            f"set -o pipefail; rm -rf {STAGE} && mkdir -p {STAGE} && tar -cf - {flags} -C {SOURCE} . | tar -xf - -C {STAGE}"
+            f" && cd {STAGE} && {ESCAPING_LINKS_CHECK}",
             user="root", timeout_sec=SNAPSHOT_TIMEOUT_SEC,
         )
         if result.return_code != 0:
