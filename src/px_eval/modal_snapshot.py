@@ -22,6 +22,46 @@ SOURCE = PurePosixPath("/app")
 STAGE = "/tmp/px-snapshot"
 MARKER = ".px-modal-snapshot.json"
 SNAPSHOT_TIMEOUT_SEC = 600
+# Run in the stage. Harbor's own Modal download of /app (tar_transfer.extract_dir, tarfile filter="data")
+# skips each symlink that is absolute or resolves outside /app. Drop those links here too, plus any link
+# that gets out only through one of them (Harbor would keep that one, dangling), so the verifier never
+# follows a link out of /app. Every link is judged before any is removed, so the order does not matter.
+DROP_ESCAPING_LINKS = r"""
+# Succeed if path $1 leaves the stage when the stage is mounted at /app, as in the verifier. The walk
+# reads links from the stage (what the verifier mounts; the live /app still has the excluded paths) and
+# treats its root as the top, so any `..` above it counts as leaving, even ../px-snapshot/x or ../app/x.
+escapes() {
+  local cur= todo=$1 part next target hops=0
+  while [ -n "$todo" ]; do
+    part=${todo%%/*}
+    if [ "$part" = "$todo" ]; then todo=; else todo=${todo#*/}; fi
+    case $part in
+      ''|.) ;;
+      ..) [ -n "$cur" ] || return 0; cur=${cur%/*} ;;
+      *) next=$cur/$part
+         if [ -L ".$next" ]; then
+           hops=$((hops + 1)); [ $hops -le 40 ] || return 0  # a link loop: drop it, like the kernel's ELOOP
+           target=$(readlink -- ".$next") || exit 1
+           case $target in /*) return 0 ;; esac
+           todo=$target${todo:+/$todo}
+         else
+           cur=$next
+         fi ;;
+    esac
+  done
+  return 1
+}
+find . -type l -print0 | {
+  drop=()
+  while IFS= read -r -d '' link; do
+    if escapes "${link#./}"; then drop+=("$link"); fi
+  done
+  for link in "${drop[@]}"; do
+    echo "dropping symlink that points outside the snapshot: $link -> $(readlink -- "$link")" >&2
+    rm -f -- "$link" || exit 1
+  done
+}
+"""
 
 
 class SnapshotModalEnvironment(ModalEnvironment):
@@ -49,11 +89,14 @@ class SnapshotModalEnvironment(ModalEnvironment):
         # The same tar excludes as Harbor's download, so the verifier sees the same files.
         flags = " ".join(f"--exclude={shlex.quote(pattern)}" for pattern in exclude)
         result = await self.exec(
-            f"set -o pipefail; rm -rf {STAGE} && mkdir -p {STAGE} && tar -cf - {flags} -C {SOURCE} . | tar -xf - -C {STAGE}",
+            f"set -o pipefail; rm -rf {STAGE} && mkdir -p {STAGE} && tar -cf - {flags} -C {SOURCE} . | tar -xf - -C {STAGE}"
+            f" && cd {STAGE} || exit\n{DROP_ESCAPING_LINKS}",
             user="root", timeout_sec=SNAPSHOT_TIMEOUT_SEC,
         )
         if result.return_code != 0:
             raise RuntimeError(f"could not stage {SOURCE} for a snapshot: {result.stderr or result.stdout}")
+        if result.stderr:
+            self.logger.warning(result.stderr.strip())
         image = await self._sandbox.snapshot_directory.aio(STAGE, timeout=SNAPSHOT_TIMEOUT_SEC, ttl=None)
         Path(target_dir).mkdir(parents=True, exist_ok=True)
         (Path(target_dir) / MARKER).write_text(json.dumps({"image_id": image.object_id, "source": str(SOURCE)}))
