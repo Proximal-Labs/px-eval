@@ -24,6 +24,7 @@ def environment(return_code: int = 0) -> snap.SnapshotModalEnvironment:
     env._sandbox = MagicMock()
     env._sandbox.snapshot_directory.aio = AsyncMock(return_value=MagicMock(object_id="im-123"))
     env._sandbox.mount_image.aio = AsyncMock()
+    env.logger = MagicMock()
     env.exec = AsyncMock(return_value=ExecResult(return_code=return_code, stdout="", stderr="tar failed"))
     return env
 
@@ -52,23 +53,56 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         env._sandbox.snapshot_directory.aio.assert_not_awaited()
 
     @unittest.skipUnless(REAL_SHELL, "needs bash, GNU tar and realpath -m")
-    async def test_symlinks_out_of_app_are_refused(self):
-        for name, target in [("absolute", "/etc/passwd"), ("relative", "../../outside")]:
+    async def test_symlinks_out_of_app_are_dropped(self):
+        for name, target in [("absolute", "/etc/passwd"), ("relative", "../../outside"),
+                             ("through a link", "../up/etc"), ("absolute into the stage", "stage")]:
             with self.subTest(name), TemporaryDirectory() as root:
-                env = self.local_environment(root, {"solve.py": None, "sub/link": target})
-                with self.assertRaisesRegex(RuntimeError, f"outside the snapshot: ./sub/link -> {target}"):
-                    await env.download_dir(str(snap.SOURCE), self.target)
-                env._sandbox.snapshot_directory.aio.assert_not_awaited()
+                if name == "absolute into the stage":
+                    target = f"{root}/stage/solve.py"
+                env = self.local_environment(root, {"solve.py": None, "sub/link": target, "up": ".."})
+                await env.download_dir(str(snap.SOURCE), self.target)
+                stage = Path(root) / "stage"
+                self.assertFalse(os.path.lexists(stage / "sub/link"))
+                self.assertTrue((stage / "solve.py").is_file())
+                env._sandbox.snapshot_directory.aio.assert_awaited_once()
+                self.assertIn(f"dropping symlink that points outside the snapshot: ./sub/link -> {target}",
+                              env.logger.warning.call_args.args[0])
 
     @unittest.skipUnless(REAL_SHELL, "needs bash, GNU tar and realpath -m")
     async def test_symlinks_inside_app_are_kept(self):
         with TemporaryDirectory() as root:
-            env = self.local_environment(root, {"solve.py": None, "sub/link": "../solve.py", "self": "."})
+            env = self.local_environment(
+                root, {"solve.py": None, "sub/link": "../solve.py", "self": ".", "dangling": "sub/missing"})
             await env.download_dir(str(snap.SOURCE), self.target)
             self.assertEqual(os.readlink(Path(root) / "stage/sub/link"), "../solve.py")
+            self.assertEqual(os.readlink(Path(root) / "stage/dangling"), "sub/missing")
             env._sandbox.snapshot_directory.aio.assert_awaited_once()
+            env.logger.warning.assert_not_called()
 
-    def local_environment(self, root: str, files: dict[str, str | None]) -> snap.SnapshotModalEnvironment:
+    @unittest.skipUnless(REAL_SHELL, "needs bash, GNU tar and realpath -m")
+    async def test_excluded_symlinks_do_not_matter(self):
+        with TemporaryDirectory() as root:
+            env = self.local_environment(root, {"solve.py": None, "venv/bin/python": "/usr/bin/python3"})
+            await env.download_dir_with_exclusions(source_dir=str(snap.SOURCE), target_dir=self.target, exclude=["venv"])
+            self.assertFalse((Path(root) / "stage/venv").exists())
+            self.assertTrue((Path(root) / "stage/solve.py").is_file())
+            env._sandbox.snapshot_directory.aio.assert_awaited_once()
+            env.logger.warning.assert_not_called()
+
+    @unittest.skipUnless(REAL_SHELL, "needs bash, GNU tar and realpath -m")
+    async def test_stage_needs_gnu_realpath(self):
+        with TemporaryDirectory() as root:
+            fake = Path(root) / "bin"
+            fake.mkdir()
+            (fake / "realpath").write_text("#!/bin/sh\nexit 1\n")
+            (fake / "realpath").chmod(0o755)
+            env = self.local_environment(root, {"solve.py": None}, path=f"{fake}:{os.environ['PATH']}")
+            with self.assertRaisesRegex(RuntimeError, r"realpath -m \(GNU coreutils\) required"):
+                await env.download_dir(str(snap.SOURCE), self.target)
+            env._sandbox.snapshot_directory.aio.assert_not_awaited()
+
+    def local_environment(self, root: str, files: dict[str, str | None],
+                          path: str | None = None) -> snap.SnapshotModalEnvironment:
         """Run the real staging command on this computer, with /app and the stage under `root`."""
         source, stage = Path(root) / "app", Path(root) / "stage"
         for name, link in files.items():
@@ -79,7 +113,8 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
                 (source / name).symlink_to(link)
 
         async def run(command, **_):
-            done = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+            done = subprocess.run(["bash", "-c", command], capture_output=True, text=True,
+                                  env={**os.environ, "PATH": path or os.environ["PATH"]})
             return ExecResult(return_code=done.returncode, stdout=done.stdout, stderr=done.stderr)
 
         env = environment()

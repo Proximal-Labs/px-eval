@@ -22,16 +22,24 @@ SOURCE = PurePosixPath("/app")
 STAGE = "/tmp/px-snapshot"
 MARKER = ".px-modal-snapshot.json"
 SNAPSHOT_TIMEOUT_SEC = 600
-# Run in the stage: fail on a symlink that is absolute or resolves outside it, as Harbor's own
-# /app transfer does (tarfile filter="data"), so the verifier never follows a link out of /app.
-ESCAPING_LINKS_CHECK = (
-    "find . -type l -exec sh -c '"
-    "for link; do target=$(readlink \"$link\"); "
-    "case $target in /*) ;; *) case $(realpath -m -- \"$(dirname -- \"$link\")/$target\") in "
-    "\"$0\"|\"$0\"/*) continue;; esac;; esac; "
-    "echo \"symlink points outside the snapshot: $link -> $target\" >&2; exit 1; "
-    "done' \"$(pwd -P)\" {} +"
-)
+# Run in the stage. Harbor's own Modal download of /app (tar_transfer.extract_dir, tarfile filter="data")
+# skips each symlink that is absolute or resolves outside /app and keeps the rest; drop the same links
+# here, so the verifier never follows a link out of /app. One realpath call resolves every relative link.
+DROP_ESCAPING_LINKS = r"""
+realpath -m / >/dev/null 2>&1 || { echo "realpath -m (GNU coreutils) required" >&2; exit 1; }
+here=$(pwd -P)
+find . -type l -lname '/*' -printf 'dropping symlink that points outside the snapshot: %p -> %l\n' -delete >&2
+mapfile -d '' links < <(find . -type l -print0)
+if [ ${#links[@]} -gt 0 ]; then
+  mapfile -d '' paths < <(printf '%s\0' "${links[@]}" | xargs -0 realpath -mz --)
+  [ ${#paths[@]} -eq ${#links[@]} ] || { echo "could not resolve every symlink" >&2; exit 1; }
+  for i in "${!links[@]}"; do
+    case ${paths[i]} in "$here"|"$here"/*) continue;; esac
+    echo "dropping symlink that points outside the snapshot: ${links[i]} -> $(readlink -- "${links[i]}")" >&2
+    rm -f -- "${links[i]}"
+  done
+fi
+"""
 
 
 class SnapshotModalEnvironment(ModalEnvironment):
@@ -60,11 +68,13 @@ class SnapshotModalEnvironment(ModalEnvironment):
         flags = " ".join(f"--exclude={shlex.quote(pattern)}" for pattern in exclude)
         result = await self.exec(
             f"set -o pipefail; rm -rf {STAGE} && mkdir -p {STAGE} && tar -cf - {flags} -C {SOURCE} . | tar -xf - -C {STAGE}"
-            f" && cd {STAGE} && {ESCAPING_LINKS_CHECK}",
+            f" && cd {STAGE} || exit\n{DROP_ESCAPING_LINKS}",
             user="root", timeout_sec=SNAPSHOT_TIMEOUT_SEC,
         )
         if result.return_code != 0:
             raise RuntimeError(f"could not stage {SOURCE} for a snapshot: {result.stderr or result.stdout}")
+        if result.stderr:
+            self.logger.warning(result.stderr.strip())
         image = await self._sandbox.snapshot_directory.aio(STAGE, timeout=SNAPSHOT_TIMEOUT_SEC, ttl=None)
         Path(target_dir).mkdir(parents=True, exist_ok=True)
         (Path(target_dir) / MARKER).write_text(json.dumps({"image_id": image.object_id, "source": str(SOURCE)}))
