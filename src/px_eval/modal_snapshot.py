@@ -23,22 +23,44 @@ STAGE = "/tmp/px-snapshot"
 MARKER = ".px-modal-snapshot.json"
 SNAPSHOT_TIMEOUT_SEC = 600
 # Run in the stage. Harbor's own Modal download of /app (tar_transfer.extract_dir, tarfile filter="data")
-# skips each symlink that is absolute or resolves outside /app and keeps the rest; drop the same links
-# here, so the verifier never follows a link out of /app. One realpath call resolves every relative link.
+# skips each symlink that is absolute or resolves outside /app. Drop those links here too, plus any link
+# that gets out only through one of them (Harbor would keep that one, dangling), so the verifier never
+# follows a link out of /app. Every link is judged before any is removed, so the order does not matter.
 DROP_ESCAPING_LINKS = r"""
-realpath -m / >/dev/null 2>&1 || { echo "realpath -m (GNU coreutils) required" >&2; exit 1; }
-here=$(pwd -P)
-find . -type l -lname '/*' -printf 'dropping symlink that points outside the snapshot: %p -> %l\n' -delete >&2
-mapfile -d '' links < <(find . -type l -print0)
-if [ ${#links[@]} -gt 0 ]; then
-  mapfile -d '' paths < <(printf '%s\0' "${links[@]}" | xargs -0 realpath -mz --)
-  [ ${#paths[@]} -eq ${#links[@]} ] || { echo "could not resolve every symlink" >&2; exit 1; }
-  for i in "${!links[@]}"; do
-    case ${paths[i]} in "$here"|"$here"/*) continue;; esac
-    echo "dropping symlink that points outside the snapshot: ${links[i]} -> $(readlink -- "${links[i]}")" >&2
-    rm -f -- "${links[i]}"
+# Succeed if path $1 leaves the stage when the stage is mounted at /app, as in the verifier. The walk
+# reads links from the stage (what the verifier mounts; the live /app still has the excluded paths) and
+# treats its root as the top, so any `..` above it counts as leaving, even ../px-snapshot/x or ../app/x.
+escapes() {
+  local cur= todo=$1 part next target hops=0
+  while [ -n "$todo" ]; do
+    part=${todo%%/*}
+    if [ "$part" = "$todo" ]; then todo=; else todo=${todo#*/}; fi
+    case $part in
+      ''|.) ;;
+      ..) [ -n "$cur" ] || return 0; cur=${cur%/*} ;;
+      *) next=$cur/$part
+         if [ -L ".$next" ]; then
+           hops=$((hops + 1)); [ $hops -le 40 ] || return 0  # a link loop: drop it, like the kernel's ELOOP
+           target=$(readlink -- ".$next") || exit 1
+           case $target in /*) return 0 ;; esac
+           todo=$target${todo:+/$todo}
+         else
+           cur=$next
+         fi ;;
+    esac
   done
-fi
+  return 1
+}
+find . -type l -print0 | {
+  drop=()
+  while IFS= read -r -d '' link; do
+    if escapes "${link#./}"; then drop+=("$link"); fi
+  done
+  for link in "${drop[@]}"; do
+    echo "dropping symlink that points outside the snapshot: $link -> $(readlink -- "$link")" >&2
+    rm -f -- "$link" || exit 1
+  done
+}
 """
 
 
